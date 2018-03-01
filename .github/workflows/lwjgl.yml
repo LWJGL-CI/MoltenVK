@@ -1,0 +1,84 @@
+name: LWJGL Build
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+env:
+  S3_PARAMS: --cache-control "public,must-revalidate,proxy-revalidate,max-age=0"
+
+jobs:
+  macos:
+    name: macOS ${{ matrix.ARCH }}
+    runs-on: ${{ matrix.RUNNER }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - ARCH: x64
+            RUNNER: macos-26-intel
+            PLATFORM: x86_64
+            CPU_FLAGS: -march=x86-64-v3
+          - ARCH: arm64
+            RUNNER: lwjgl-macos-26-arm64
+            PLATFORM: arm64
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Configure Xcode
+        id: xcode
+        run: |
+          echo "version=$(xcodebuild -version | tr ' ' '_' | paste -sd- -)" >> "$GITHUB_OUTPUT"
+          cat > "$RUNNER_TEMP/lwjgl.xcconfig" <<'EOF'
+          ARCHS = ${{ matrix.PLATFORM }}
+          MACOSX_DEPLOYMENT_TARGET = ${{ env.MACOSX_DEPLOYMENT_TARGET }}
+          OTHER_CFLAGS = $(inherited) ${{ matrix.CPU_FLAGS }}
+          OTHER_CPLUSPLUSFLAGS = $(inherited) ${{ matrix.CPU_FLAGS }}
+          EOF
+          echo "XCODE_XCCONFIG_FILE=$RUNNER_TEMP/lwjgl.xcconfig" >> "$GITHUB_ENV"
+      - name: Cache Dependencies
+        uses: actions/cache@v5
+        id: cache-dependencies
+        with:
+          path: |
+            External/build
+            !External/build/Intermediates
+          key: ${{ runner.os }}-${{ steps.xcode.outputs.version }}-${{ matrix.ARCH }}-${{ hashFiles('.github/workflows/lwjgl.yml', 'fetchDependencies', 'ExternalRevisions/**', 'ExternalDependencies.xcodeproj/**', 'Scripts/**') }}
+      - name: Fetch Dependencies (Use Built Cache)
+        run: ./fetchDependencies -v --none
+        if: steps.cache-dependencies.outputs.cache-hit == 'true'
+      - name: Fetch Dependencies
+        run: ./fetchDependencies -v --macos
+        if: steps.cache-dependencies.outputs.cache-hit != 'true'
+      - name: Print dependencies log on failure
+        run: cat dependenciesbuild.log
+        if: failure()
+      - name: Build
+        run: |
+          xcodebuild -verbose -project MoltenVKPackaging.xcodeproj \
+            -scheme "MoltenVK Package (macOS only)" -configuration Release \
+            GCC_PREPROCESSOR_DEFINITIONS='$(inherited) MVK_LOGGING_ENABLED=0' CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath bin build -IDEBuildOperationMaxNumberOfConcurrentCompileTasks=4
+          strip -u -r Package/Latest/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib
+      - name: Print log on failure
+        run: cat "xcodebuild.log"
+        if: failure()
+      - name: Record git revision
+        run: git log --first-parent --pretty=format:%H HEAD~2..HEAD~1 > libMoltenVK.dylib.git
+      - name: Upload artifacts
+        env:
+          AWS_DEFAULT_REGION: us-east-1
+          AWS_ACCESS_KEY_ID: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+        run: |
+          aws s3 cp Package/Latest/MoltenVK/dynamic/dylib/macOS/libMoltenVK.dylib s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
+          aws s3 cp libMoltenVK.dylib.git s3://lwjgl-build/nightly/macosx/${{ matrix.ARCH }}/ ${{ env.S3_PARAMS }}
